@@ -11,7 +11,7 @@
 # 仓库根目录
 pwsh tools/devcheck/devcheck.ps1                 # 跑 all（vendor ps1 gen rust logic front ci）
 pwsh tools/devcheck/devcheck.ps1 -Layer vendor,logic
-pwsh tools/devcheck/devcheck.ps1 -SelfTest       # 自检：注入 17 个错误，确认每层都会报错
+pwsh tools/devcheck/devcheck.ps1 -SelfTest       # 自检：注入 16 个错误，确认每层都会报错
 pwsh tools/devcheck/devcheck.ps1 -SkipInstall    # 缺工具链时 SKIP 而不是自动安装
 ```
 
@@ -38,12 +38,12 @@ pwsh tools/devcheck/devcheck.ps1 -SkipInstall    # 缺工具链时 SKIP 而不�
 ## `vendor` 层：源码只从本仓库拉
 
 本仓库就是上游安装器的**源码快照**（仓库根即源码），构建必须完全基于它。这一层把
-这条约束变成可执行的断言（十项，任何一项不满足就失败）：
+这条约束变成可执行的断言（九项，任何一项不满足就失败）：
 
 1. 仓库根不存在 `.gitmodules`（源码不是 submodule）
 2. 快照完整：`Cargo.toml` / `Cargo.lock` / `package.json` / `pnpm-lock.yaml` /
    `build.ps1` / `scripts/merge-release-bundle.mjs` / `native/main.rs` /
-   `native/builder/pack.rs` / `native/installer/uninstall.rs` / `native/session/plan.rs` /
+   `builder/src/pack.rs` / `native/installer/uninstall.rs` / `native/session/plan.rs` /
    `native/utils/config_keys.rs` 都在
 3. `.github/workflows/*.yml`、`scripts/*.mjs`、`build.ps1` 里**没有任何**从外部拉取的
    动作：`releases/download`、`release-downloader`、`git clone`、`git submodule`、
@@ -58,11 +58,7 @@ pwsh tools/devcheck/devcheck.ps1 -SkipInstall    # 缺工具链时 SKIP 而不�
 5. 每个 `git = "..."` cargo 依赖都在 `Cargo.lock` 里锁到 40 位 commit
    （否则 CI 可能拉到漂移的分支），且没有一个指向上游仓库
 6. npm 依赖全部是 registry 版本，没有 `git:` / `http:` / `github:` / `file:` / `link:` 形式
-7. `rcedit-rs` 的 vendored 副本完整（含两份 LICENSE 与 `LOCAL_PATCHES.md`），
-   `rescle.cc` 里没有 `std::locale::empty(`（MSVC 14.51 / VS 2026 已移除该非标准扩展，
-   `windows-latest` 上必然 `error C2039`），`rcedit` 依赖是 `path` 形式，
-   `Cargo.lock` 里不再出现 `git+https://github.com/Devolutions/rcedit-rs`
-8. **遥测已物理移除，不许回归**（上游把安装器错误上报到 Sentry，前端还往统计端点
+7. **遥测已物理移除，不许回归**（上游把安装器错误上报到 Sentry，前端还往统计端点
    POST 使用事件；本项目两条通道都拔了）。四组断言：
    - `native/utils/sentry.rs` 不许再出现；
    - `Cargo.toml` 不许再声明 `sentry` / `sentry-tracing` / `whoami`，`Cargo.lock` 里
@@ -74,20 +70,20 @@ pwsh tools/devcheck/devcheck.ps1 -SkipInstall    # 缺工具链时 SKIP 而不�
      `sendInsight` / `getInsightBase` / `evCache`；
    - 兜底：整棵树的文本文件（不含 `.md`）里不许出现上报域名 `cocogoat`（DSN 与
      统计端点都带它）
-9. **写进 ARP 的卸载命令行必须能跑**：`UninstallString` 的值必须整体被引号包住
+8. **写进 ARP 的卸载命令行必须能跑**：`UninstallString` 的值必须整体被引号包住
    （默认装在 `Program Files\` 下，不加引号时「应用和功能」会按第一个空格把命令
    截断成 `C:\Program`）；`QuietUninstallString` 里出现的每个 `-x` / `--xxx` 都要在
    `native/cli/mod.rs` 的 `OPTS` 表里真的声明过，且至少要有一个选项 —— 否则它跟
    `UninstallString` 没区别，静默卸载会弹界面
-10. **停更 / 无保障的依赖不许回归**：`mslnk` / `nt_version` 换成了系统 API，
+9. **停更 / 无保障的依赖不许回归**：`mslnk` / `nt_version` 换成了系统 API，
     msquic 系换成 `quinn` + `rustls`，zip 换回 crates.io 的 `zip` + 自己的条目名解码；
     `Cargo.toml` / `Cargo.lock` 里出现这些名字就报错。顺带断言
     `libs/{THIRDPARTY.md,hdiff-sys/LICENSE,hpatch-sys/LICENSE}` 都在 —— 那两份
     vendored 的 HDiffPatch 源码是 MIT，许可证必须随源码分发
 
-第 5、7、8 项扫 `Cargo.toml` / `rescle.cc` / 源码时都会**先剥掉注释**：这些文件里的
-注释本身就会写出「原为 `git = "..."`」「原为 `std::locale::empty()`」这类说明文字，
-不剥掉就会自己误报自己。第 8 项的域名兜底还额外**跳过 `.md`**，并跳过
+第 5、7 项扫 `Cargo.toml` / 源码时都会**先剥掉注释**：这些文件里的
+注释本身就会写出「原为 `git = "..."`」这类说明文字，
+不剥掉就会自己误报自己。第 7 项的域名兜底还额外**跳过 `.md`**，并跳过
 `tools/devcheck`、`.github`、`.agents` —— 那些地方写的是「哪些东西已被移除」，
 不是随产物发布的代码。
 
@@ -102,7 +98,7 @@ pwsh tools/devcheck/devcheck.ps1 -SkipInstall    # 缺工具链时 SKIP 而不�
 
 被抽出来的东西覆盖三类：**决定删什么的**（`native/installer/uninstall.rs` 的删目录 /
 删快捷方式 / 删计划任务安全阀、跨用户重放白名单）、**决定放行什么路径的**
-（`native/fs/staging.rs`、`native/session/plan.rs`、`native/builder/extract.rs`）、
+（`native/fs/staging.rs`、`native/session/plan.rs`、`builder/src/extract.rs`）、
 以及**判定不可逆结论的**（微软签名、H3 证书固定的 SPKI 哈希、嵌入名保留字、
 未识别配置键）。Windows 专有的 IO / 注册表 / 计划任务实现不在抽取范围内。
 
@@ -144,8 +140,8 @@ prettier 只查 `web/agreement.ts`：`web/` 其余文件沿用上游既有格式
 
 检查工具最大的风险是「跑通了但其实什么都没查」。`-SelfTest` 先正常生成一次，然后
 逐个注入错误，确认对应的层真的会失败；任何一层「注入了错误却没报错」= 自检失败。
-17 个用例覆盖上面每一层，包括：源码变成 submodule、工作流里出现外部拉取、ARP 用了
-不存在的选项、`rescle.cc` 用回 `locale::empty()`、遥测调用 / 依赖 / 上报域名回到树里、
+16 个用例覆盖上面每一层，包括：源码变成 submodule、工作流里出现外部拉取、ARP 用了
+不存在的选项、遥测调用 / 依赖 / 上报域名回到树里、
 停更依赖被写回、抽取清单里的 item 被改名、删目录安全阀被放宽、Rust 类型错误、
 TS 类型错误、action 版本低于下限、
 工作流不再跑 `all` 集合、`build` 脚本丢掉拼接一步。

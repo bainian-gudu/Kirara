@@ -660,3 +660,11 @@ exe 与 `v1.0.1` 同为 7043584 字节（内嵌资产帧随 PE 节按 4096 对�
 - **未做的事**：桌面交互路径（WebView2 界面、UAC 弹窗、OneDrive 重定向目录）要在
   目标 Windows 机器上按 runbook 路线 B 手跑；`docs/notes/` 里少数上游笔记仍把
   `msquic` 列为 C 依赖示例，属于上游文档，未改动。
+
+## 上游 8225490 同步（2026-12-06）
+
+- 合并 `upstream/main 8225490`（20 个提交）到 `sync/upstream-8225490`；14 个未合并路径、34 个冲突块。
+- 上游把 builder 拆成 workspace member（`native/builder` → `builder/src`），并改用 editpe 取代 rcedit；`vendor/rcedit-rs` 从构建链退役（目录暂留）。
+- L2 / L8 / L13 迁到 `builder/src/pack.rs`；L11 的 devcheck 路径与 rcedit 检查同步更新。
+- 按 D1–D4 取本地：L1 遥测移除、L9 外观与单行进度、L10 仅 Windows 交付、L8 图标 fail-fast。
+- 静态门禁：`cargo xwin check --all-targets` 0 error、builder 51 个单测通过、`tsc --noEmit`、`rsbuild build`、devcheck（rust 层因缺 MSVC 跳过）通过。

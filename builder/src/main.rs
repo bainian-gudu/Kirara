@@ -8,11 +8,13 @@ mod gen;
 mod local;
 mod metadata;
 mod pack;
+mod pe_res;
 // 与安装器、sfx 共用，各二进制只用到其中一部分
-#[path = "../pack_format.rs"]
+#[path = "../../native/pack_format.rs"]
 #[allow(dead_code)]
 mod pack_format;
 mod replace_bin;
+mod split;
 mod utils;
 
 pub fn main() {
@@ -55,6 +57,12 @@ async fn async_main() {
         Command::ReplaceBin(args) => {
             if let Err(e) = replace_bin::replace_bin_cli(args).await {
                 eprintln!("Replace-bin failed: {e}");
+                std::process::exit(1);
+            }
+        }
+        Command::Split(args) => {
+            if let Err(e) = split::split_cli(args).await {
+                eprintln!("Split failed: {e}");
                 std::process::exit(1);
             }
         }

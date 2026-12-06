@@ -209,7 +209,6 @@ pub enum IpcResult {
 impl IpcResult {
     pub fn insight(&self) -> Option<InsightItem> {
         match self {
-            IpcResult::InstallFile(r) => r.insight.clone(),
             IpcResult::InstallMultichunkStream(r) => Some(r.insight.clone()),
             _ => None,
         }
@@ -364,6 +363,28 @@ mod tests {
         assert!(
             matches!(extract(&ta.error), Extracted::Uncoded { detail } if detail.contains("ipc shape"))
         );
+
+        use crate::fs::ClassifiedNetworkError;
+        use crate::utils::net_failure::{self, NetFailure};
+        let net_err = TACommandError::new(anyhow::Error::new(ClassifiedNetworkError {
+            failure: NetFailure::short_body(),
+            original_error: Box::new(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "truncated",
+            )),
+            url: "http://cdn.example/pkg".into(),
+        }));
+        let back = roundtrip(&PipeMsg::Err(
+            "n".into(),
+            IpcError::from_ta(&net_err),
+            network::Stats::default(),
+        ));
+        let PipeMsg::Err(_, ipc, _) = back else {
+            panic!("variant lost");
+        };
+        let ta = ipc.into_ta();
+        let net = net_failure::find(&*ta.error).expect("network failure classification preserved");
+        assert_eq!(net.tag, "NET_SHORT_BODY");
     }
 
     #[test]
@@ -391,6 +412,7 @@ mod tests {
             md5: None,
             xxh: Some("ff".into()),
             clear_installer_index_mark: Some(false),
+            initial_used: 0,
         });
         let back = roundtrip(&op);
         let IpcOperation::InstallFile(args) = back else {

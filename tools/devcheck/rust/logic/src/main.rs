@@ -632,16 +632,24 @@ fn main() {
         "绝对路径拒绝",
     );
     check(
+        relative_under_root(&out_root, "\\abs").is_none(),
+        "反斜杠绝对路径拒绝",
+    );
+    check(
         relative_under_root(&out_root, "").is_none(),
         "空路径拒绝",
     );
-    // `Path::components()` 会把中间的 `.` 归一掉（只有开头的 `.` 会留下 CurDir
-    // 而被拒绝），所以 `a/./b` 落在输出根内，属于放行而不是越界。
-    eqs(
-        posix(&relative_under_root(&out_root, "a/./b")
-            .expect("中间的 `.` 由 components() 归一，不越界")),
-        &format!("{}/a/b", posix(&out_root)),
-        "中间的 `.` 归一后仍在根内",
+    check(
+        relative_under_root(&out_root, "a/./b").is_none(),
+        "`.` 段拒绝",
+    );
+    check(
+        relative_under_root(&out_root, "a//b").is_none(),
+        "空段拒绝",
+    );
+    check(
+        relative_under_root(&out_root, "sub/C:evil.exe").is_none(),
+        "嵌套盘符 / ADS 拒绝",
     );
     check(
         relative_under_root(&out_root, "./a").is_none(),

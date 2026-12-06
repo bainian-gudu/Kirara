@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'preact/hooks';
 import { invoke, listen } from './host';
-import { ready as i18nReady, t } from './i18n';
+import { ready as i18nReady } from './i18n';
 import {
   errorDialogArgs,
   intent,
@@ -20,53 +20,10 @@ import { SourcePanel } from './panels/SourcePanel';
 import { CdkPanel } from './panels/CdkPanel';
 import { AgreementPanel } from './panels/AgreementPanel';
 import { registerPluginBridge } from './plugin-host';
-import { Dialog } from './ui/Dialog';
 import { IconClose, IconMinimize } from './ui/icons';
 import { Spinner } from './ui/Spinner';
 
 type Panel = 'source' | 'cdk' | null;
-
-function PromptModal({ ui }: { ui: UiState }) {
-  const prompt = ui.pending;
-  if (!prompt) return null;
-  const title = t(`prompt.${prompt.kind}.title`, prompt.params);
-  // copy that names the items in its sentence gets no separate list
-  const listed = !t(`prompt.${prompt.kind}.message`).includes('{items}');
-  const message = t(`prompt.${prompt.kind}.message`, {
-    ...prompt.params,
-    items: prompt.items.join('\n'),
-  });
-  return (
-    <Dialog
-      title={<div class="title">{title}</div>}
-      desc={<div class="desc">{message}</div>}
-      footer={
-        <>
-          <button
-            class="btn btn-install btn-install-2rd neutral"
-            onClick={() => void intent({ kind: 'answer', id: prompt.id, ok: false })}
-          >
-            {t('dialog.cancel')}
-          </button>
-          <button
-            class="btn btn-install"
-            onClick={() => void intent({ kind: 'answer', id: prompt.id, ok: true })}
-          >
-            {t('dialog.ok')}
-          </button>
-        </>
-      }
-    >
-      {listed && prompt.items.length ? (
-        <ul class="prompt-items">
-          {prompt.items.map((item) => (
-            <li key={item}>{item}</li>
-          ))}
-        </ul>
-      ) : null}
-    </Dialog>
-  );
-}
 
 function Screen({
   ui,
@@ -113,6 +70,41 @@ export function App() {
   // 点 Mirror 卡片时记下候选 URI；确定成功才提交，取消只关面板。
   const [cdkUri, setCdkUri] = useState<string | null>(null);
   const [copyReady, setCopyReady] = useState(false);
+  const needsThemeCss = ui?.theme === 'css';
+  const [themeCssReady, setThemeCssReady] = useState(false);
+
+  useEffect(() => {
+    if (!needsThemeCss) {
+      setThemeCssReady(false);
+      return;
+    }
+    let active = true;
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      window.clearTimeout(fallback);
+      if (active) {
+        setThemeCssReady(true);
+      }
+    };
+    const fallback = window.setTimeout(finish, 3000);
+    const link = document.createElement('link');
+    link.rel = 'stylesheet';
+    link.href = '/theme.css';
+    link.addEventListener('load', finish, { once: true });
+    link.addEventListener('error', finish, { once: true });
+    document.head.appendChild(link);
+    if (link.sheet) {
+      finish();
+    }
+    return () => {
+      active = false;
+      window.clearTimeout(fallback);
+      link.remove();
+    };
+  }, [needsThemeCss]);
+
   const [showAgreement, setShowAgreement] = useState(false);
   // Renderer-local view state (not in UiState). 内联了协议正文时必须手动勾选；
   // 没有正文时保持上游的默认勾选。`null` 表示用户还没动过，勾选态跟着协议是否内联
@@ -121,7 +113,7 @@ export function App() {
   const agreement = ui?.project.agreement ?? null;
   // 弹窗与主界面同处一层：弹窗自身不铺底色（见 layout.css 的 .dialog），
   // 打开时主界面整块让位，否则会从弹窗下面透出来。
-  const overlay = ui !== null && (panel !== null || showAgreement || ui.pending !== null);
+  const overlay = ui !== null && (panel !== null || showAgreement);
 
   useEffect(() => {
     void i18nReady().then(() => setCopyReady(true));
@@ -145,7 +137,7 @@ export function App() {
     };
   }, []);
 
-  if (!ui || !copyReady) {
+  if (!ui || !copyReady || (needsThemeCss && !themeCssReady)) {
     return (
       <div class="main">
         <div class="init-loading">
@@ -157,7 +149,6 @@ export function App() {
 
   return (
     <div class="main">
-      {ui.theme === 'css' ? <link rel="stylesheet" href="/theme.css" /> : null}
       <div class={`content ${ui.project.borderless ? 'borderless' : ''}`} hidden={overlay}>
         {ui.project.borderless ? (
           <div class="controls">
@@ -222,7 +213,6 @@ export function App() {
           }}
         />
       ) : null}
-      {ui.pending ? <PromptModal ui={ui} /> : null}
     </div>
   );
 }
