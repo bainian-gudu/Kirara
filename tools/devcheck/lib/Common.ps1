@@ -166,10 +166,9 @@ $script:SelfTestRepoFiles = @(
     'web/agreement.ts',
     'native/cli/mod.rs',
     'native/installer/registry.rs',
-    'native/builder/pack.rs',
+    'builder/src/pack.rs',
     'Cargo.toml',
-    'package.json',
-    'vendor/rcedit-rs/rcedit-sys/src/rescle.cc'
+    'package.json'
 )
 
 function Clear-RepoMutations {

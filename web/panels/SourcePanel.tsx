@@ -74,9 +74,16 @@ export function SourcePanel({
 
   return (
     <Dialog
+      class="source-dialog"
       title={<div class="title">{t('ready.select_source')}</div>}
       desc={
         <div class="desc">{t('ready.source_multi', { title: ui.project.title })}</div>
+      }
+      onClose={onClose}
+      footer={
+        <button class="btn btn-install neutral" onClick={onClose}>
+          {t('dialog.cancel')}
+        </button>
       }
     >
       <div class="card-container">

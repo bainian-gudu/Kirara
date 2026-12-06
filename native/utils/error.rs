@@ -5,7 +5,6 @@
 use crate::dfs::InsightItem;
 use std::sync::{Arc, Mutex};
 
-// Just extending the `anyhow::Error`
 #[derive(Debug)]
 pub struct TACommandError {
     pub error: anyhow::Error,

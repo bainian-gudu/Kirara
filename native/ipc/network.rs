@@ -237,6 +237,8 @@ mod tests {
             concurrency: 1,
             dl_dir: String::new(),
             prefetch_bytes: 0,
+            slow_speed_bytes: crate::session::download_plan::DEFAULT_SLOW_SPEED_BYTES,
+            max_retries: crate::session::download_plan::DEFAULT_MAX_RETRIES,
         });
         let context = super::super::download::context(
             &super::super::download::Job {
@@ -261,9 +263,7 @@ mod tests {
                 ));
             })
             .await;
-        super::super::download::finish(&context, false)
-            .await
-            .unwrap();
+        super::super::download::finish(&context);
         super::super::download::end(&id);
     }
 }

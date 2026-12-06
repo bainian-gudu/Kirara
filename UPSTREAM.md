@@ -7,8 +7,8 @@
 | --- | --- |
 | 上游仓库 | https://github.com/YuehaiTeam/kachina-installer |
 | 迁移基线 | `main` 提交 `05a14107fc024645e1ad350fd3b4dffa62ae1368`（2026-09-25） |
-| 最后同步 | `main` 提交 `f2a5184`（2026-11-20），2026-11-22 合并（51 个上游提交） |
-| 上游最新 tag | 仍是 `0.5.1`（`ae461aa9`）；`f2a5184` 为未发版的 `main` 头 |
+| 最后同步 | `main` 提交 `8225490`（2026-12-01），2026-12-06 合并（20 个上游提交） |
+| 上游最新 tag | 仍是 `0.5.1`（`ae461aa9`）；`8225490` 为未发版的 `main` 头 |
 | 用途 | 构建 `kirara-builder.exe`，供下游 HoYoEnhance 打包安装器 / 更新器 / 卸载器 |
 
 ## 为什么把源码放进仓库
@@ -25,8 +25,10 @@
 Git 祖先**，因此旧分支的本地修改是按行为逐项移植，而不是合并或 cherry-pick。
 
 **后续同步是普通合并**：`main` 与上游已有共同祖先，直接
-`git fetch upstream && git merge upstream/main`。2026-11-22 已把 `f2a5184` 合并进来
-（40 处冲突，决策与逐文件处置见 [`docs/upstream-sync-plan-2026-11-22.md`](docs/upstream-sync-plan-2026-11-22.md)）。
+`git fetch upstream && git merge upstream/main`。2026-12-06 已把 `8225490` 合并进来
+（14 个未合并路径 / 34 个冲突块，决策与逐文件处置见
+[`docs/upstream-sync-plan-2026-12-06.md`](docs/upstream-sync-plan-2026-12-06.md)；上一次 `f2a5184` 见
+[`docs/upstream-sync-plan-2026-11-22.md`](docs/upstream-sync-plan-2026-11-22.md)）。
 再同步时先跑 `git merge-tree --write-tree main upstream/main` 试算冲突，再决定排期。
 
 ## 本地修改（重要）

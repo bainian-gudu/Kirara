@@ -1,7 +1,7 @@
 cargo-features = ["profile-rustflags", "trim-paths"]
 [package]
 name = "kachina-installer"
-version = "0.1.0"
+version.workspace = true
 description = "Unified installer and upgrader"
 authors = ["YuehaiTeam"]
 edition = "2021"
@@ -10,6 +10,13 @@ default-run = "kachina-installer"
 [features]
 # release 默认不开 DevTools。需要在安装器里按 F12 / Ctrl+Shift+I 打开时再开。
 webview-devtools = []
+
+[workspace]
+members = ["builder"]
+default-members = [".", "builder"]
+
+[workspace.package]
+version = "0.1.0"
 
 [dependencies]
 webview2-com = "0.39"
@@ -42,7 +49,6 @@ reqwest = { version = "0.12", default-features = false, features = [
 native-tls = "0.2"
 futures = "0.3"
 tokio-util = { version = "0.7", features = ["io-util"] }
-async-walkdir = "2.0"
 windows = { version = "0.62", features = [
     "Win32_System_Console",
     "Win32_System_Com",
@@ -71,20 +77,11 @@ windows = { version = "0.62", features = [
 
 lazy_static = "1.5"
 twox-hash = "2.1.0"
-pin-project = "1.1.7"
 fmmap = { version = "0.4", features = ["tokio"] }
-clap = { version = "4.5", features = ["derive"] }
 chrono = "0.4.39"
 uuid = { version = "1.16", features = ["v4"] }
 hpatch-sys = { path = "libs/hpatch-sys" }
-hdiff-sys = { path = "libs/hdiff-sys" }
-ignore = "0.4.23"
 num_cpus = "1.16.0"
-indicatif = { version = "0.17.9", features = ["tokio"] }
-console = "0.15.10"
-# 仓库内副本：上游 `Devolutions/rcedit-rs` 的 `rescle.cc` 用了 MSVC 已移除的
-# `std::locale::empty()`，MSVC 14.51 起编不过。差异与升级方式见 vendor/rcedit-rs/LOCAL_PATCHES.md。
-rcedit = { path = "vendor/rcedit-rs" }
 windows-registry = "0.5"
 # 不再用 xytoki/zip2 fork：它只把 `read.rs` 的 UTF-8 判定写死成 true。这里改用
 # crates.io 的 zip，并在 native/thirdparty/mirrorc.rs 里按 name_raw() 自己解条目名。
@@ -142,14 +139,14 @@ zstd = "0.13"
 [dev-dependencies]
 # session::state 的 icacls 测试用例需要当前用户名
 whoami = "1.6.0"
+# 仅测试代码使用：cli/mod.rs 的 clap 对拍 oracle、ipc/install_file.rs 的 hdiff round-trip。
+clap = { version = "4.5", features = ["derive"] }
+hdiff-sys = { path = "libs/hdiff-sys" }
+tokio = { version = "1", features = ["test-util"] }
 
 [[bin]]
 name = "kachina-installer"
 path = "native/main.rs"
-
-[[bin]]
-name = "kachina-builder"
-path = "native/builder/main.rs"
 
 [[bin]]
 name = "kachina-sfx"

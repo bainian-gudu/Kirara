@@ -61,18 +61,6 @@ jobs:
         -Run { Test-VendoredSource } `
         -Cleanup { Restore-RepoFile -Backup (Get-RepoBackupPath -Path $registryFile) -Path $registryFile }
 
-    # ---- vendor：rescle.cc 里再出现 locale::empty() ----
-    #      这是 vendored 副本里唯一的「MSVC 版本敏感」代码，用注释形式注入不算
-    #      （检查会剥掉 // 注释），所以注入一行真代码。
-    $rescleFile = Join-Path $RepoRoot 'vendor/rcedit-rs/rcedit-sys/src/rescle.cc'
-    Add-Case 'vendor 层能抓到 rescle.cc 用回 locale::empty()' `
-        -Mutate {
-            Add-Content -Path $rescleFile -Encoding utf8 `
-                -Value "`nstatic void _devcheck_selftest() { std::locale l(std::locale::empty()); (void)l; }"
-        } `
-        -Run { Test-VendoredSource } `
-        -Cleanup { Restore-RepoFile -Backup (Get-RepoBackupPath -Path $rescleFile) -Path $rescleFile }
-
     # ---- vendor：遥测调用被加回源码 ----
     #      注入一行**真代码**：注释形式不算（检查会剥掉 // 注释）。
     $telemetryFile = Join-Path $RepoRoot 'web/devcheck-selftest-telemetry.ts'
@@ -124,7 +112,7 @@ jobs:
 
     # ---- gen：抽取清单里的 item 在源码里消失（上游改名 / 删除）----
     #      「找不到就抛错」是这套抽取的地基：静默少抽一个安全阀等于没测。
-    $packFile = Join-Path $RepoRoot 'native/builder/pack.rs'
+    $packFile = Join-Path $RepoRoot 'builder/src/pack.rs'
     Add-Case 'gen 层能抓到清单里的 item 在源码里消失' `
         -Mutate {
             $original = [System.IO.File]::ReadAllText($packFile)

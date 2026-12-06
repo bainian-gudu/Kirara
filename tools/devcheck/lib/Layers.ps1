@@ -17,8 +17,8 @@ function Get-WorkflowJobText {
 
 function Test-VendoredSource {
     # 源码必须是「仓库内的快照」：CI 与脚本都不许从上游拉源码或下二进制，只能从本
-    # 仓库构建。同时把「已经移除的东西不许回来」钉住（遥测、停更依赖、git 形式的
-    # rcedit），以及写进注册表的卸载命令行必须真的能被自己的 CLI 解析。
+    # 仓库构建。同时把「已经移除的东西不许回来」钉住（遥测、停更依赖），以及写进
+    # 注册表的卸载命令行必须真的能被自己的 CLI 解析。
     $notes = [System.Collections.Generic.List[string]]::new()
     $ka = $RepoRoot
 
@@ -36,7 +36,8 @@ function Test-VendoredSource {
         'build.ps1',
         'scripts/merge-release-bundle.mjs',
         'native/main.rs',
-        'native/builder/pack.rs',
+        'builder/Cargo.toml',
+        'builder/src/pack.rs',
         'native/installer/uninstall.rs',
         'native/session/plan.rs',
         'native/utils/config_keys.rs'
@@ -155,35 +156,7 @@ function Test-VendoredSource {
     }
     $notes.Add('npm 依赖全部来自 registry')
 
-    # 7) rcedit-rs 的 vendored 副本：唯一需要 C++ 编译器的依赖。为什么不用 git 依赖、
-    #    与上游差在哪、怎么升级：副本目录里的 LOCAL_PATCHES.md。
-    $rc = 'vendor/rcedit-rs'
-    $rcRequired = @(
-        "$rc/Cargo.toml", "$rc/LICENSE", "$rc/LICENSE.rcedit",
-        "$rc/LOCAL_PATCHES.md", "$rc/README.md", "$rc/src/lib.rs",
-        "$rc/rcedit-sys/Cargo.toml", "$rc/rcedit-sys/build.rs", "$rc/rcedit-sys/src/lib.rs",
-        "$rc/rcedit-sys/src/rescle.cc", "$rc/rcedit-sys/src/rescle.h",
-        "$rc/rcedit-sys/src/librcedit.cpp"
-    )
-    foreach ($r in $rcRequired) {
-        if (-not (Test-Path -LiteralPath (Join-Path $ka $r))) { throw "rcedit-rs vendored 副本不完整，缺 $r" }
-    }
-    # 只看可执行代码：rescle.cc 里解释这处修改的注释本身就会写出 locale::empty()。
-    $rescle = (([System.IO.File]::ReadAllLines((Join-Path $ka "$rc/rcedit-sys/src/rescle.cc"))) |
-        ForEach-Object { ($_ -replace '//.*$', '') }) -join "`n"
-    if ($rescle -match 'locale::empty\s*\(') {
-        throw 'rescle.cc 用回了 std::locale::empty() —— MSVC 14.51(VS 2026) 起已移除，windows-latest 上必然 error C2039'
-    }
-    if ($cargoTomlCode -match '(?m)^\s*rcedit\s*=\s*\{[^\n]*\bgit\s*=') {
-        throw 'rcedit 依赖又指回 git 上游了 —— 必须用 vendor/rcedit-rs 的副本'
-    }
-    if ($cargoTomlCode -notmatch '(?m)^\s*rcedit\s*=\s*\{[^\n]*path\s*=') {
-        throw 'rcedit 依赖不是 path 形式（应指向 vendor/rcedit-rs）'
-    }
-    if ($cargoLock -match 'source = "git\+https://github\.com/Devolutions/rcedit-rs') {
-        throw 'Cargo.lock 里 rcedit 仍然是 git 来源 —— 应随 path 依赖一起更新'
-    }
-    $notes.Add('rcedit-rs 已 vendored(含 MSVC 14.51 修复)')
+    # 7) rcedit-rs 已随上游 builder 拆分退役（builder 改用 editpe），不再要求 vendored 副本。
 
     # 8) 遥测已物理移除，不许回归。
     #    上游有两条外发通道：Rust 侧把 panic / anyhow 错误连环境信息一起上报到 Sentry，
@@ -355,7 +328,7 @@ function New-GenSources {
 
 function Test-RustTypecheck {
     # 整棵根 crate 在 x86_64-pc-windows-msvc 上编一遍（--all-targets 连单测一起）。
-    # native 依赖（libs/hdiff-sys、libs/hpatch-sys、vendor/rcedit-rs）带 C++，只能靠
+    # native 依赖（libs/hdiff-sys、libs/hpatch-sys）带 C++，只能靠
     # MSVC 的 cl.exe 为 msvc 目标编，所以这一层只在 Windows 上跑。
     if (-not $script:IsWin) {
         Skip-Layer 'native 依赖的 C++ 构建脚本需要 MSVC 的 cl.exe，无法在非 Windows 上为 windows-msvc 目标编译'

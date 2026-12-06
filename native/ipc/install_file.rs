@@ -7,16 +7,15 @@
 //! that task on the one handle the file was created with, so a staged file is
 //! opened and closed exactly once.
 
-use crate::utils::code::{extract, Attach, Cancelled, Extracted, FILE_IO_FAILED, HASH_MISMATCH};
+use crate::utils::code::{
+    code_for_local_io, extract, Attach, Cancelled, Extracted, FILE_IO_FAILED, HASH_MISMATCH,
+};
 use crate::verified_write::{
     copy_into, is_cancel, Expected, Failure, HashingWriter, ProgressReader,
 };
 use crate::{
     dfs::{apply_insight_error, InsightItem},
-    fs::{
-        create_http_stream, create_resolved_stream, create_staged_file_blocking,
-        ClassifiedNetworkError,
-    },
+    fs::{create_resolved_stream, create_staged_file_blocking, ClassifiedNetworkError},
     ipc::{progress_notify, IpcError, Progress, ProgressNotify},
     utils::{error::TAResult, net_failure::NetFailure},
 };
@@ -28,7 +27,10 @@ use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::io::{BufRead, BufWriter, Read, Seek};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Mutex,
+};
 use tokio::io::AsyncReadExt;
 
 fn default_as_false() -> bool {
@@ -38,7 +40,6 @@ fn default_as_false() -> bool {
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct InstallResult {
     pub bytes_transferred: usize,
-    pub insight: Option<InsightItem>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -73,6 +74,14 @@ pub enum InstallFileSource {
 impl InstallFileSource {
     pub(crate) fn is_local(&self) -> bool {
         matches!(self, Self::Local { .. })
+    }
+
+    fn part_count(&self) -> usize {
+        match self {
+            Self::Sliced { parts, .. } => parts.len(),
+            Self::Url { .. } => 1,
+            Self::Local { .. } => 0,
+        }
     }
 
     fn skips_decompress(&self) -> bool {
@@ -160,6 +169,10 @@ pub struct InstallFileArgs {
     pub md5: Option<String>,
     pub xxh: Option<String>,
     pub clear_installer_index_mark: Option<bool>,
+    /// Retries already consumed before this call (e.g. inherited by a member
+    /// falling back from a merged group).
+    #[serde(default)]
+    pub initial_used: u8,
 }
 
 impl InstallFileArgs {
@@ -192,12 +205,6 @@ impl Drop for TemporaryFile {
 type InsightHandle = Option<Arc<Mutex<InsightItem>>>;
 type SyncInput = Box<dyn Read + Send>;
 
-fn snapshot_insight(handle: &InsightHandle) -> Option<InsightItem> {
-    handle
-        .as_ref()
-        .and_then(|h| h.lock().ok().map(|insight| insight.clone()))
-}
-
 fn fail_with_insight(
     err: anyhow::Error,
     handle: &InsightHandle,
@@ -218,7 +225,10 @@ fn write_failure(failure: Failure, target: &Path) -> anyhow::Error {
     match failure {
         Failure::Cancelled => Cancelled.into(),
         Failure::Read(e) => source_failure(e),
-        Failure::Write(e) => anyhow::Error::new(e).context("WRITE_TARGET_ERR"),
+        Failure::Write(e) => {
+            let code = code_for_local_io(&e);
+            anyhow::Error::new(e).context("WRITE_TARGET_ERR").attach(code)
+        }
         Failure::Size { expected, actual } => anyhow::anyhow!(
             "File {} size mismatch: expected {expected} bytes, got {actual}",
             target.display()
@@ -229,7 +239,10 @@ fn write_failure(failure: Failure, target: &Path) -> anyhow::Error {
             target.display()
         )
         .attach(HASH_MISMATCH),
-        Failure::ReadBack(e) => anyhow::Error::new(e).context("VERIFY_TARGET_ERR"),
+        Failure::ReadBack(e) => {
+            let code = code_for_local_io(&e);
+            anyhow::Error::new(e).context("VERIFY_TARGET_ERR").attach(code)
+        }
         Failure::Altered { written, read } => anyhow::Error::new(AlteredAfterWrite {
             target: target.display().to_string(),
             written,
@@ -355,13 +368,18 @@ impl<R: BufRead> BufRead for Traced<R> {
     }
 }
 
+struct UnboundedFlag {
+    url: String,
+    active: Arc<AtomicBool>,
+}
+
 /// zstd over a source. The source's own read errors pass through unchanged;
 /// errors the decoder raises itself become [`Undecodable`], or a short body
 /// when a network response declared no length (`unbounded`, its sanitized
 /// URL): there the frame running past the end means the body was cut off.
 struct Decoded<R: BufRead> {
     decoder: zstd::stream::read::Decoder<'static, Traced<R>>,
-    unbounded: Option<String>,
+    unbounded: Option<UnboundedFlag>,
 }
 
 impl<R: BufRead> Read for Decoded<R> {
@@ -374,11 +392,13 @@ impl<R: BufRead> Read for Decoded<R> {
             }
             let ran_out = cause.kind() == std::io::ErrorKind::UnexpectedEof;
             match &self.unbounded {
-                Some(url) if ran_out => std::io::Error::other(ClassifiedNetworkError {
-                    failure: NetFailure::short_body(),
-                    original_error: Box::new(cause),
-                    url: url.clone(),
-                }),
+                Some(u) if ran_out && u.active.load(Ordering::Relaxed) => {
+                    std::io::Error::other(ClassifiedNetworkError {
+                        failure: NetFailure::short_body(),
+                        original_error: Box::new(cause),
+                        url: u.url.clone(),
+                    })
+                }
                 _ => std::io::Error::other(Undecodable {
                     before: (!ran_out).then_some(source.seen),
                     cause,
@@ -395,7 +415,7 @@ enum RawSource {
     /// `unbounded`: see [`Decoded`].
     Stream {
         stream: Box<dyn tokio::io::AsyncRead + Unpin + Send>,
-        unbounded: Option<String>,
+        unbounded: Option<UnboundedFlag>,
     },
 }
 
@@ -408,41 +428,26 @@ impl RawSource {
     }
 }
 
-/// Insights a failure of one input is recorded on: the request's, or, for a
-/// sliced source, its parts'.
-struct SourceInsight {
-    request: InsightHandle,
-    parts: Option<SlicedParts>,
-}
-
-/// The parts of a sliced source, in stream order, and the insight of the
-/// request that delivered each.
+/// Per-request delivered byte intervals of a streamed source.
 struct SlicedParts {
-    lens: Vec<u64>,
     insights: super::download::PartInsights,
 }
 
-impl SourceInsight {
-    fn none() -> Self {
-        Self {
-            request: None,
-            parts: None,
-        }
+fn fail_parts(
+    err: anyhow::Error,
+    parts: &Option<SlicedParts>,
+) -> crate::utils::error::TACommandError {
+    if let Some(parts) = parts {
+        parts.blame(&err);
     }
-
-    fn fail(&self, err: anyhow::Error) -> crate::utils::error::TACommandError {
-        if let Some(parts) = &self.parts {
-            parts.blame(&err);
-        }
-        fail_with_insight(err, &self.request)
-    }
+    crate::utils::error::TACommandError::new(err)
 }
 
 impl SlicedParts {
-    /// Records wrong data (`HASH_MISMATCH`) on the parts that can have
-    /// delivered it: those within [`UNDECODABLE_REACH`] before where the
-    /// decoder gave up, or every part when nothing narrows it down (a hash
-    /// that does not match, a frame that runs past the end).
+    /// Records wrong data (`HASH_MISMATCH`) on every request whose delivered
+    /// bytes can have caused it: those within [`UNDECODABLE_REACH`] before
+    /// where the decoder gave up, or every request that delivered bytes when
+    /// nothing narrows it down (a hash mismatch or frame past end).
     fn blame(&self, err: &anyhow::Error) {
         if !matches!(extract(err), Extracted::Coded(c) if c.code == HASH_MISMATCH)
             || altered_after_write(err)
@@ -454,14 +459,14 @@ impl SlicedParts {
             .find_map(|e| e.downcast_ref::<Undecodable>())
             .and_then(|u| u.before);
         let insights = self.insights.lock().unwrap_or_else(|e| e.into_inner());
-        let mut start = 0;
-        for (len, insight) in self.lens.iter().zip(insights.iter()) {
-            let end = start + len;
-            let suspect =
-                before.is_none_or(|b| start < b && b.saturating_sub(UNDECODABLE_REACH) < end);
-            start = end;
-            if let (true, Some(insight)) = (suspect, insight) {
-                if let Ok(mut item) = insight.lock() {
+        for seg in insights.iter() {
+            if seg.start >= seg.end {
+                continue;
+            }
+            let suspect = before
+                .is_none_or(|b| seg.start < b && b.saturating_sub(UNDECODABLE_REACH) < seg.end);
+            if suspect {
+                if let Ok(mut item) = seg.insight.lock() {
                     apply_insight_error(&mut item, err);
                 }
             }
@@ -469,30 +474,24 @@ impl SlicedParts {
     }
 }
 
-async fn open_source(source: &InstallFileSource) -> TAResult<(RawSource, SourceInsight)> {
+async fn open_source_with_budget(
+    source: &InstallFileSource,
+    used: Vec<u8>,
+) -> TAResult<(
+    RawSource,
+    Option<SlicedParts>,
+    Option<super::download::PartAttemptHandle>,
+)> {
     match source {
         InstallFileSource::Sliced { parts, .. } => {
-            if let [(offset, len)] = parts.as_slice() {
-                let (reader, _, insight) =
-                    create_resolved_stream(*offset as usize, *len as usize, None).await?;
-                return Ok((
-                    RawSource::stream(reader),
-                    SourceInsight {
-                        request: Some(insight),
-                        parts: None,
-                    },
-                ));
-            }
-            let (reader, insights) = super::download::sliced(parts.clone());
+            let (reader, insights, handle) = super::download::stream_parts(
+                super::download::StreamSpec::Sliced(parts.clone()),
+                used,
+            );
             Ok((
                 RawSource::stream(reader),
-                SourceInsight {
-                    request: None,
-                    parts: Some(SlicedParts {
-                        lens: parts.iter().map(|&(_, len)| len).collect(),
-                        insights,
-                    }),
-                },
+                Some(SlicedParts { insights }),
+                Some(handle),
             ))
         }
         InstallFileSource::Url {
@@ -502,16 +501,26 @@ async fn open_source(source: &InstallFileSource) -> TAResult<(RawSource, SourceI
             request_range,
             ..
         } => {
-            let (stream, length, insight) =
-                create_http_stream(url, *offset, *size, request_range.as_deref()).await?;
-            let unbounded = (*size == 0 && length == 0)
-                .then(|| crate::utils::url::sanitize_url_for_logging(url));
-            Ok((
-                RawSource::Stream { stream, unbounded },
-                SourceInsight {
-                    request: Some(insight),
-                    parts: None,
+            let (reader, insights, handle) = super::download::stream_parts(
+                super::download::StreamSpec::Url {
+                    url: url.clone(),
+                    offset: *offset,
+                    size: *size,
+                    request_range: request_range.clone(),
                 },
+                used,
+            );
+            let unbounded = (*size == 0).then(|| UnboundedFlag {
+                url: crate::utils::url::sanitize_url_for_logging(url),
+                active: handle.unbounded.clone(),
+            });
+            Ok((
+                RawSource::Stream {
+                    stream: reader,
+                    unbounded,
+                },
+                Some(SlicedParts { insights }),
+                Some(handle),
             ))
         }
         InstallFileSource::Local { offset, size, .. } => {
@@ -520,7 +529,7 @@ async fn open_source(source: &InstallFileSource) -> TAResult<(RawSource, SourceI
                 .as_slice()
                 .get(*offset..offset + size)
                 .context("MMAP_ERR")?;
-            Ok((RawSource::Bytes(bytes), SourceInsight::none()))
+            Ok((RawSource::Bytes(bytes), None, None))
         }
     }
 }
@@ -529,7 +538,7 @@ async fn open_source(source: &InstallFileSource) -> TAResult<(RawSource, SourceI
 fn decoded<R: BufRead + Send + 'static>(
     reader: R,
     decompress: bool,
-    unbounded: Option<String>,
+    unbounded: Option<UnboundedFlag>,
 ) -> Result<SyncInput> {
     if !decompress {
         return Ok(Box::new(reader));
@@ -564,10 +573,24 @@ fn owned_input(bytes: Vec<u8>, decompress: bool) -> Result<SyncInput> {
     decoded(std::io::Cursor::new(bytes), decompress, None)
 }
 
-async fn open_input(source: &InstallFileSource) -> TAResult<(SyncInput, SourceInsight)> {
-    let (raw, insight) = open_source(source).await?;
-    let input = sync_input(raw, !source.skips_decompress()).map_err(|e| insight.fail(e))?;
-    Ok((input, insight))
+async fn open_input_with_budget(
+    source: &InstallFileSource,
+    used: Vec<u8>,
+) -> TAResult<(
+    SyncInput,
+    Option<SlicedParts>,
+    Option<super::download::PartAttemptHandle>,
+)> {
+    let (raw, parts, attempt) = open_source_with_budget(source, used).await?;
+    match sync_input(raw, !source.skips_decompress()) {
+        Ok(input) => Ok((input, parts, attempt)),
+        Err(e) => {
+            if let Some(attempt) = attempt {
+                let _ = attempt.finish(false).await;
+            }
+            Err(fail_parts(e.attach(HASH_MISMATCH), &parts))
+        }
+    }
 }
 
 /// Starts `work` on the blocking pool with the download job's cancellation
@@ -667,8 +690,25 @@ fn write_patched(
             } else {
                 // the readers' own errors come back as they were raised, so a
                 // network cancel or reset, or an undecodable diff, is still
-                // recognised
-                source_failure(e).context("PATCH_FAILED_ERR")
+                // recognised; plain local I/O errors get a local error code,
+                // and hpatch algorithm failures get HASH_MISMATCH
+                let is_carrier = e.kind() == std::io::ErrorKind::Other
+                    && e.raw_os_error().is_none()
+                    && e.get_ref().is_some();
+                let is_shared = e
+                    .get_ref()
+                    .is_some_and(|p| p.is::<super::download::SharedError>());
+                let has_net = crate::utils::net_failure::find(&e).is_some();
+                let local_code = (!is_carrier && !has_net).then(|| code_for_local_io(&e));
+                let is_hpatch_failure = is_carrier && !is_shared && !has_net;
+                let err = source_failure(e).context("PATCH_FAILED_ERR");
+                if let Some(code) = local_code {
+                    err.attach(code)
+                } else if is_hpatch_failure {
+                    err.attach(HASH_MISMATCH)
+                } else {
+                    err
+                }
             }
         })?;
     commit_output(writer, target)?;
@@ -680,13 +720,160 @@ fn open_old(args: &InstallFileArgs) -> Result<(std::fs::File, u64)> {
         .old
         .as_deref()
         .ok_or_else(|| anyhow::anyhow!("patch without an old file"))?;
-    let file = std::fs::File::open(path).context("OPEN_TARGET_ERR")?;
-    let size = file.metadata().context("GET_TARGET_SIZE_ERR")?.len();
+    let file = std::fs::File::open(path).map_err(|e| {
+        let code = code_for_local_io(&e);
+        anyhow::Error::new(e).context("OPEN_TARGET_ERR").attach(code)
+    })?;
+    let size = file
+        .metadata()
+        .map_err(|e| {
+            let code = code_for_local_io(&e);
+            anyhow::Error::new(e)
+                .context("GET_TARGET_SIZE_ERR")
+                .attach(code)
+        })?
+        .len();
     Ok((file, size))
 }
 
 fn work_total(args: &InstallFileArgs) -> u64 {
     args.mode.transfer_total(args.output_size)
+}
+
+fn is_fatal_local_or_cancel(err: &anyhow::Error) -> bool {
+    matches!(extract(err), Extracted::Cancelled) || crate::utils::code::is_fatal_local(err)
+}
+
+fn is_hash_mismatch(err: &anyhow::Error) -> bool {
+    matches!(extract(err), Extracted::Coded(c) if c.code == HASH_MISMATCH)
+}
+
+fn is_short_body(err: &anyhow::Error) -> bool {
+    crate::utils::net_failure::find(err.as_ref()).is_some_and(|f| f.tag == "NET_SHORT_BODY")
+}
+
+/// Charges 1 retry to every part requested during the failed attempt and
+/// returns whether all parts remain within the `1 + max_retries` budget.
+fn consume_attempt_retry(
+    part_used: &mut Vec<u8>,
+    outcome: super::download::PartAttemptOutcome,
+    max_retries: Option<u8>,
+) -> bool {
+    *part_used = outcome.used;
+    for (u, &req) in part_used.iter_mut().zip(&outcome.requested) {
+        if req {
+            *u = u.saturating_add(1);
+        }
+    }
+    let session_stopped = super::download::CURRENT
+        .try_with(|c| c.stop.is_cancelled())
+        .unwrap_or(false);
+    max_retries.is_some_and(|n| !session_stopped && part_used.iter().all(|&u| u <= n))
+}
+
+enum PatchOld<'a> {
+    Installed,
+    BaseFile(&'a std::fs::File, u64),
+}
+
+async fn install_patch_with_retry(
+    source: &InstallFileSource,
+    diff_size: usize,
+    old_source: PatchOld<'_>,
+    args: &InstallFileArgs,
+    target: &Path,
+    reporter: &Reporter,
+) -> TAResult<usize> {
+    let max_retries = super::download::CURRENT
+        .try_with(|c| c.session.max_retries)
+        .ok();
+    let part_count = source.part_count();
+    if part_count > 0 && max_retries.is_some_and(|n| args.initial_used > n) {
+        return Err(anyhow::anyhow!("part retry budget exhausted").into());
+    }
+    let mut part_used = vec![args.initial_used; part_count];
+    let mut first_attempt = true;
+    let label = match old_source {
+        PatchOld::Installed => "patch",
+        PatchOld::BaseFile(..) => "hybrid patch",
+    };
+    loop {
+        if first_attempt {
+            reporter.segment();
+            first_attempt = false;
+        } else {
+            reporter.reset_segment();
+        }
+        let cloned_base = match old_source {
+            PatchOld::Installed => None,
+            PatchOld::BaseFile(base_file, base_len) => Some((
+                base_file.try_clone().map_err(|e| {
+                    let code = code_for_local_io(&e);
+                    anyhow::Error::new(e).context("OPEN_TARGET_ERR").attach(code)
+                })?,
+                base_len,
+            )),
+        };
+        let (diff, parts, attempt) = open_input_with_budget(source, part_used.clone()).await?;
+        let (job_args, job_target, job_reporter) =
+            (args.clone(), target.to_path_buf(), reporter.clone());
+        let res = run_blocking(target, move |cancelled| {
+            let (mut old, old_size) = match cloned_base {
+                Some((mut handle, base_len)) => {
+                    handle
+                        .rewind()
+                        .context("OPEN_TARGET_ERR")
+                        .attach(FILE_IO_FAILED)?;
+                    (handle, base_len)
+                }
+                None => open_old(&job_args)?,
+            };
+            write_patched(
+                &mut old,
+                old_size,
+                diff,
+                diff_size,
+                &job_args,
+                &job_target,
+                &job_reporter,
+                cancelled,
+            )
+        })
+        .await;
+        match res {
+            Ok(()) => {
+                if let Some(attempt) = attempt {
+                    attempt.finish(true).await?;
+                }
+                return Ok(diff_size);
+            }
+            Err(err) => {
+                let outcome = match attempt {
+                    Some(attempt) => Some(attempt.finish(false).await?),
+                    None => None,
+                };
+                let ta_err = fail_parts(err, &parts);
+                if !is_fatal_local_or_cancel(&ta_err.error)
+                    && !is_hash_mismatch(&ta_err.error)
+                    && is_short_body(&ta_err.error)
+                {
+                    if let Some(outcome) = outcome {
+                        if consume_attempt_retry(&mut part_used, outcome, max_retries) {
+                            tracing::warn!(
+                                "short {label} body on {}, retrying diff (part_used={:?}, max={:?}): {:#}",
+                                args.target,
+                                part_used,
+                                max_retries,
+                                ta_err.error
+                            );
+                            continue;
+                        }
+                    }
+                }
+                return Err(ta_err);
+            }
+        }
+    }
 }
 
 pub async fn ipc_install_file(
@@ -695,46 +882,85 @@ pub async fn ipc_install_file(
 ) -> TAResult<InstallResult> {
     let target = PathBuf::from(&args.target);
     let reporter = Reporter::new(work_total(&args), notify);
-    let (bytes_transferred, insight) = match args.mode.clone() {
+    let bytes_transferred = match args.mode.clone() {
         InstallFileMode::Direct(source) => {
-            reporter.segment();
-            let (mut input, insight) = open_input(&source).await?;
-            let (job_args, job_target, job_reporter) =
-                (args.clone(), target.clone(), reporter.clone());
-            let written = run_blocking(&target, move |cancelled| {
-                write_direct(
-                    &mut *input,
-                    &job_args,
-                    &job_target,
-                    &job_reporter,
-                    cancelled,
-                )
-            })
-            .await
-            .map_err(|e| insight.fail(e))?;
-            (written, insight)
+            let max_retries = super::download::CURRENT
+                .try_with(|c| c.session.max_retries)
+                .ok();
+            let part_count = source.part_count();
+            if part_count > 0 && max_retries.is_some_and(|n| args.initial_used > n) {
+                return Err(anyhow::anyhow!("part retry budget exhausted").into());
+            }
+            let mut part_used = vec![args.initial_used; part_count];
+            let mut first_attempt = true;
+            loop {
+                if first_attempt {
+                    reporter.segment();
+                    first_attempt = false;
+                } else {
+                    reporter.reset();
+                }
+                let (mut input, parts, attempt) =
+                    open_input_with_budget(&source, part_used.clone()).await?;
+                let (job_args, job_target, job_reporter) =
+                    (args.clone(), target.clone(), reporter.clone());
+                let res = run_blocking(&target, move |cancelled| {
+                    write_direct(
+                        &mut *input,
+                        &job_args,
+                        &job_target,
+                        &job_reporter,
+                        cancelled,
+                    )
+                })
+                .await;
+                match res {
+                    Ok(written) => {
+                        if let Some(attempt) = attempt {
+                            attempt.finish(true).await?;
+                        }
+                        break written;
+                    }
+                    Err(err) => {
+                        let outcome = match attempt {
+                            Some(attempt) => Some(attempt.finish(false).await?),
+                            None => None,
+                        };
+                        let ta_err = fail_parts(err, &parts);
+                        if is_fatal_local_or_cancel(&ta_err.error) {
+                            return Err(ta_err);
+                        }
+                        if let Some(outcome) = outcome {
+                            if !is_hash_mismatch(&ta_err.error) && !is_short_body(&ta_err.error) {
+                                return Err(ta_err);
+                            }
+                            if consume_attempt_retry(&mut part_used, outcome, max_retries) {
+                                tracing::warn!(
+                                    "attempt failure on {}, retrying whole file (part_used={:?}, max={:?}): {:#}",
+                                    args.target,
+                                    part_used,
+                                    max_retries,
+                                    ta_err.error
+                                );
+                                continue;
+                            }
+                            return Err(ta_err);
+                        }
+                        return Err(ta_err);
+                    }
+                }
+            }
         }
         InstallFileMode::Patch { source, diff_size } => {
-            reporter.segment();
-            let (diff, insight) = open_input(&source).await?;
-            let (job_args, job_target, job_reporter) =
-                (args.clone(), target.clone(), reporter.clone());
-            run_blocking(&target, move |cancelled| {
-                let (mut old, old_size) = open_old(&job_args)?;
-                write_patched(
-                    &mut old,
-                    old_size,
-                    diff,
-                    diff_size,
-                    &job_args,
-                    &job_target,
-                    &job_reporter,
-                    cancelled,
-                )
-            })
-            .await
-            .map_err(|e| insight.fail(e))?;
-            (diff_size, insight)
+            install_patch_with_retry(
+                &source,
+                diff_size,
+                PatchOld::Installed,
+                &args,
+                &target,
+                &reporter,
+            )
+            .await?
         }
         InstallFileMode::HybridPatch {
             diff,
@@ -748,16 +974,23 @@ pub async fn ipc_install_file(
             let mut base = target.as_os_str().to_owned();
             base.push(".hybrid-base");
             let base = TemporaryFile(PathBuf::from(base));
-            let (mut base_input, base_insight) = open_input(&source).await?;
+            let base_parts = source.part_count();
+            let (mut base_input, base_parts_insight, base_attempt) =
+                open_input_with_budget(&source, vec![0; base_parts]).await?;
             let (base_path, job_reporter) = (base.path().to_path_buf(), reporter.clone());
-            let (base_file, base_len) = run_blocking(&target, move |cancelled| {
+            let base_res = run_blocking(&target, move |cancelled| {
                 let mut base_file = std::fs::OpenOptions::new()
                     .read(true)
                     .write(true)
                     .create(true)
                     .truncate(true)
                     .open(&base_path)
-                    .context("CREATE_TARGET_FILE_ERR")?;
+                    .map_err(|e| {
+                        let code = code_for_local_io(&e);
+                        anyhow::Error::new(e)
+                            .context("CREATE_TARGET_FILE_ERR")
+                            .attach(code)
+                    })?;
                 let mut writer = HashingWriter::new(
                     BufWriter::with_capacity(256 * 1024, &mut base_file),
                     Expected::default(),
@@ -776,43 +1009,44 @@ pub async fn ipc_install_file(
                     .attach(FILE_IO_FAILED)?;
                 Ok((base_file, base_len))
             })
-            .await
-            .map_err(|e| base_insight.fail(e))?;
+            .await;
+            let (base_file, base_len) = match base_res {
+                Ok(pair) => {
+                    if let Some(attempt) = base_attempt {
+                        attempt.finish(true).await?;
+                    }
+                    pair
+                }
+                Err(err) => {
+                    if let Some(attempt) = base_attempt {
+                        attempt.finish(false).await?;
+                    }
+                    return Err(fail_parts(err, &base_parts_insight));
+                }
+            };
 
             // the diff request starts only once the base is ready
-            reporter.segment();
-            let (diff, insight) = open_input(&diff).await?;
-            let (job_args, job_target, job_reporter) =
-                (args.clone(), target.clone(), reporter.clone());
-            run_blocking(&target, move |cancelled| {
-                let mut base_file = base_file;
-                write_patched(
-                    &mut base_file,
-                    base_len,
-                    diff,
-                    diff_size,
-                    &job_args,
-                    &job_target,
-                    &job_reporter,
-                    cancelled,
-                )
-            })
-            .await
-            .map_err(|e| insight.fail(e))?;
+            let res = install_patch_with_retry(
+                &diff,
+                diff_size,
+                PatchOld::BaseFile(&base_file, base_len),
+                &args,
+                &target,
+                &reporter,
+            )
+            .await;
+            drop(base_file);
             drop(base);
-            (diff_size, insight)
+            res?
         }
     };
-    let insight = snapshot_insight(&insight.request);
     reporter.finish();
-    Ok(InstallResult {
-        bytes_transferred,
-        insight,
-    })
+    Ok(InstallResult { bytes_transferred })
 }
 
 /// One member of a merged request, written from its slice of the shared
-/// response.
+/// response. Streaming reads already drove `reporter` from `0` to `work_total`;
+/// this writes and verifies the buffer and marks the member finished on commit.
 fn install_chunk(
     args: &InstallFileArgs,
     mut input: SyncInput,
@@ -820,19 +1054,20 @@ fn install_chunk(
     cancelled: &dyn Fn() -> bool,
 ) -> Result<usize> {
     let target = PathBuf::from(&args.target);
+    let noop = Reporter::new(0, crate::ipc::progress_noop());
     match &args.mode {
         InstallFileMode::Direct(..) => {
-            reporter.segment();
-            let written = write_direct(&mut *input, args, &target, reporter, cancelled)?;
+            let written = write_direct(&mut *input, args, &target, &noop, cancelled)?;
+            reporter.bytes(written);
             reporter.finish();
             Ok(written)
         }
         InstallFileMode::Patch { diff_size, .. } => {
-            reporter.segment();
             let (mut old, old_size) = open_old(args)?;
             write_patched(
-                &mut old, old_size, input, *diff_size, args, &target, reporter, cancelled,
+                &mut old, old_size, input, *diff_size, args, &target, &noop, cancelled,
             )?;
+            reporter.bytes(*diff_size);
             reporter.finish();
             Ok(*diff_size)
         }
@@ -846,6 +1081,9 @@ fn install_chunk(
 pub struct InstallMultiStreamArgs {
     pub range: String,
     pub chunks: Vec<InstallFileArgs>,
+    /// Retries already consumed by this merged group.
+    #[serde(default)]
+    pub used_retries: u8,
 }
 fn chunk_span(args: &InstallFileArgs) -> (usize, usize) {
     args.mode.primary().positioned()
@@ -853,12 +1091,153 @@ fn chunk_span(args: &InstallFileArgs) -> (usize, usize) {
 
 #[derive(Debug, Clone)]
 struct ChunkWithPosition {
+    orig_index: usize,
     position: usize,
     args: InstallFileArgs,
 }
 
 /// Members written while the shared response keeps being read.
 const CHUNKS_IN_FLIGHT: usize = 4;
+
+/// Minimum scaled progress advance before emitting an intermediate streaming
+/// snapshot when the time throttle has not elapsed yet.
+const MERGED_PROGRESS_BYTES: u64 = 16 * 1024;
+const MERGED_PROGRESS_INTERVAL: std::time::Duration = std::time::Duration::from_millis(50);
+
+fn build_chunk_reporters(chunks: &[ChunkWithPosition], notify: &ProgressNotify) -> Vec<Reporter> {
+    chunks
+        .iter()
+        .map(|chunk| {
+            let notify = notify.clone();
+            let orig_index = chunk.orig_index as u32;
+            let chunk_notify = progress_notify(move |p| match p {
+                Progress::File(mut file) => {
+                    file.index = orig_index;
+                    notify(Progress::File(file));
+                }
+                p => notify(p),
+            });
+            Reporter::new(work_total(&chunk.args), chunk_notify)
+        })
+        .collect()
+}
+
+async fn read_chunk_with_progress<R: tokio::io::AsyncRead + Unpin>(
+    reader: &mut R,
+    wire_len: usize,
+    work_total: u64,
+    reporter: &Reporter,
+) -> anyhow::Result<Vec<u8>> {
+    let mut buffer = vec![0u8; wire_len];
+    let mut read = 0usize;
+    let mut last_reported = 0u64;
+    let mut last_emit = std::time::Instant::now();
+    while read < wire_len {
+        let n = reader.read(&mut buffer[read..]).await?;
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "unexpected eof while reading merged chunk",
+            )
+            .into());
+        }
+        read += n;
+        let scaled = ((read as u128 * work_total as u128) / (wire_len as u128)) as u64;
+        if scaled > last_reported
+            && (read == wire_len
+                || scaled - last_reported >= MERGED_PROGRESS_BYTES
+                || last_emit.elapsed() >= MERGED_PROGRESS_INTERVAL)
+        {
+            reporter.bytes(scaled as usize);
+            last_reported = scaled;
+            last_emit = std::time::Instant::now();
+        }
+    }
+    if last_reported < work_total {
+        reporter.bytes(work_total as usize);
+    }
+    Ok(buffer)
+}
+
+async fn run_multichunk_stream<R: tokio::io::AsyncRead + Unpin>(
+    chunks: &[ChunkWithPosition],
+    reporters: Vec<Reporter>,
+    mut reader: R,
+    insight: &InsightHandle,
+) -> TAResult<Vec<Result<usize, IpcError>>> {
+    let chunk_error = |err: anyhow::Error| IpcError::from_ta(&fail_with_insight(err, insight));
+
+    #[allow(clippy::result_large_err)] // IpcError carries InsightItem across the pipe
+    let mut results: Vec<Option<Result<usize, IpcError>>> = vec![None; chunks.len()];
+    let mut writing: VecDeque<(usize, tokio::task::JoinHandle<Result<usize>>)> = VecDeque::new();
+    #[allow(clippy::result_large_err)] // IpcError carries InsightItem across the pipe
+    let joined = |job: Result<Result<usize>, tokio::task::JoinError>| {
+        job.context("INSTALL_THREAD_ERR")
+            .and_then(|r| r)
+            .map_err(chunk_error)
+    };
+    let mut position = 0usize;
+    for (index, (chunk, reporter)) in chunks.iter().zip(reporters).enumerate() {
+        // Chunk 0 already emitted its opening segment before opening the stream
+        // so the merged group shows up immediately; subsequent chunks announce
+        // themselves before any gap skip or network read.
+        if index > 0 {
+            reporter.segment();
+        }
+        let wire_len = chunk_span(&chunk.args).1;
+        let total = work_total(&chunk.args);
+        let input: anyhow::Result<Vec<u8>> = async {
+            // the stream fails a body shorter than the range, so these reads
+            // end with all the bytes or with a network error
+            if chunk.position > position {
+                let skip = (chunk.position - position) as u64;
+                tokio::io::copy(&mut (&mut reader).take(skip), &mut tokio::io::sink()).await?;
+            }
+            read_chunk_with_progress(&mut reader, wire_len, total, &reporter).await
+        }
+        .await;
+        let buffer = match input {
+            Ok(buffer) => buffer,
+            Err(err) => {
+                if index == 0 {
+                    return Err(fail_with_insight(err, insight));
+                }
+                for (orig_index, job) in writing.drain(..) {
+                    results[orig_index] = Some(joined(job.await));
+                }
+                let error = chunk_error(err);
+                for rest in &chunks[index..] {
+                    results[rest.orig_index] = Some(Err(error.clone()));
+                }
+                break;
+            }
+        };
+        position = chunk.position + buffer.len();
+        let decompress = !chunk.args.mode.primary().skips_decompress();
+        let job_args = chunk.args.clone();
+        if writing.len() >= CHUNKS_IN_FLIGHT {
+            if let Some((orig_index, job)) = writing.pop_front() {
+                results[orig_index] = Some(joined(job.await));
+            }
+        }
+        writing.push_back((
+            chunk.orig_index,
+            spawn_job(PathBuf::from(&job_args.target), move |cancelled| {
+                let input = owned_input(buffer, decompress)?;
+                install_chunk(&job_args, input, &reporter, cancelled)
+            }),
+        ));
+    }
+    for (orig_index, job) in writing.drain(..) {
+        results[orig_index] = Some(joined(job.await));
+    }
+    #[allow(clippy::result_large_err)] // IpcError carries InsightItem across the pipe
+    let results = results
+        .into_iter()
+        .map(|slot| slot.expect("every merged chunk produces a result"))
+        .collect();
+    Ok(results)
+}
 
 pub async fn ipc_install_multichunk_stream(
     args: InstallMultiStreamArgs,
@@ -873,90 +1252,36 @@ pub async fn ipc_install_multichunk_stream(
     let mut chunks = args
         .chunks
         .into_iter()
-        .map(|args| {
+        .enumerate()
+        .map(|(orig_index, args)| {
             let position = chunk_span(&args)
                 .0
                 .checked_sub(start)
                 .ok_or_else(|| anyhow::anyhow!("merged member before range start"))?;
-            Ok(ChunkWithPosition { position, args })
+            Ok(ChunkWithPosition {
+                orig_index,
+                position,
+                args,
+            })
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
     chunks.sort_by_key(|chunk| chunk.position);
-    let (mut reader, _, insight_handle) =
-        create_resolved_stream(start, end - start + 1, Some(&args.range)).await?;
+    let reporters = build_chunk_reporters(&chunks, &notify);
+    if let Some(first) = reporters.first() {
+        first.segment();
+    }
+    let allow_too_slow = super::download::CURRENT
+        .try_with(|c| args.used_retries < c.session.max_retries)
+        .unwrap_or(true);
+    let (reader, _, insight_handle) = create_resolved_stream(
+        start,
+        end - start + 1,
+        Some(&args.range),
+        allow_too_slow,
+    )
+    .await?;
     let insight = Some(insight_handle.clone());
-    let chunk_error = |err: anyhow::Error| IpcError::from_ta(&fail_with_insight(err, &insight));
-
-    #[allow(clippy::result_large_err)] // IpcError carries InsightItem across the pipe
-    let mut results: Vec<Result<usize, IpcError>> = Vec::new();
-    // members are written in order of their position, so awaiting the oldest
-    // job first keeps `results` in member order
-    let mut writing: VecDeque<tokio::task::JoinHandle<Result<usize>>> = VecDeque::new();
-    #[allow(clippy::result_large_err)] // IpcError carries InsightItem across the pipe
-    let joined = |job: Result<Result<usize>, tokio::task::JoinError>| {
-        job.context("INSTALL_THREAD_ERR")
-            .and_then(|r| r)
-            .map_err(chunk_error)
-    };
-    let mut position = 0;
-    for (index, chunk) in chunks.iter().enumerate() {
-        let input: anyhow::Result<Vec<u8>> = async {
-            // the stream fails a body shorter than the range, so these reads
-            // end with all the bytes or with a network error
-            if chunk.position > position {
-                let skip = (chunk.position - position) as u64;
-                tokio::io::copy(&mut (&mut reader).take(skip), &mut tokio::io::sink()).await?;
-            }
-            let mut buffer = vec![0; chunk_span(&chunk.args).1];
-            reader.read_exact(&mut buffer).await?;
-            Ok(buffer)
-        }
-        .await;
-        let buffer = match input {
-            Ok(buffer) => buffer,
-            Err(err) => {
-                if index == 0 {
-                    return Err(fail_with_insight(err, &insight));
-                }
-                for job in writing.drain(..) {
-                    results.push(joined(job.await));
-                }
-                let error = chunk_error(err);
-                #[allow(clippy::result_large_err)] // IpcError carries InsightItem across the pipe
-                results.extend((index..chunks.len()).map(|_| Err(error.clone())));
-                break;
-            }
-        };
-        position = chunk.position + buffer.len();
-        let chunk_notify = {
-            let notify = notify.clone();
-            progress_notify(move |p| match p {
-                Progress::File(mut file) => {
-                    file.index = index as u32;
-                    notify(Progress::File(file));
-                }
-                p => notify(p),
-            })
-        };
-        let decompress = !chunk.args.mode.primary().skips_decompress();
-        let job_args = chunk.args.clone();
-        if writing.len() >= CHUNKS_IN_FLIGHT {
-            if let Some(job) = writing.pop_front() {
-                results.push(joined(job.await));
-            }
-        }
-        writing.push_back(spawn_job(
-            PathBuf::from(&job_args.target),
-            move |cancelled| {
-                let reporter = Reporter::new(work_total(&job_args), chunk_notify);
-                let input = owned_input(buffer, decompress)?;
-                install_chunk(&job_args, input, &reporter, cancelled)
-            },
-        ));
-    }
-    for job in writing.drain(..) {
-        results.push(joined(job.await));
-    }
+    let results = run_multichunk_stream(&chunks, reporters, reader, &insight).await?;
     let insight = insight_handle.lock().unwrap().clone();
     Ok(MultichunkResult { results, insight })
 }
@@ -1041,6 +1366,7 @@ mod tests {
             md5: None,
             xxh: Some(xxh(new)),
             clear_installer_index_mark: None,
+            initial_used: 0,
         }
     }
 
@@ -1184,14 +1510,24 @@ mod tests {
         );
 
         let parts = SlicedParts {
-            lens: vec![2, 2],
-            insights: Arc::new(Mutex::new(vec![Some(insight()), Some(insight())])),
+            insights: Arc::new(Mutex::new(vec![
+                super::super::download::DeliveredInsight {
+                    start: 0,
+                    end: 2,
+                    insight: insight(),
+                },
+                super::super::download::DeliveredInsight {
+                    start: 2,
+                    end: 4,
+                    insight: insight(),
+                },
+            ])),
         };
         let blamed = |parts: &SlicedParts| -> Vec<Option<String>> {
             let insights = parts.insights.lock().unwrap();
             insights
                 .iter()
-                .map(|i| i.as_ref().unwrap().lock().unwrap().error.clone())
+                .map(|seg| seg.insight.lock().unwrap().error.clone())
                 .collect()
         };
         parts.blame(&altered());
@@ -1367,6 +1703,23 @@ mod tests {
         });
         let dir = temp_dir();
         let target = dir.join("out.bin");
+        let id = uuid::Uuid::new_v4().to_string();
+        super::super::download::begin(super::super::download::Config {
+            id: id.clone(),
+            concurrency: 2,
+            dl_dir: dir.to_string_lossy().into_owned(),
+            prefetch_bytes: 0,
+            slow_speed_bytes: crate::session::download_plan::DEFAULT_SLOW_SPEED_BYTES,
+            max_retries: 0,
+        });
+        let ctx = super::super::download::context(
+            &super::super::download::Job {
+                session: id.clone(),
+                large: false,
+            },
+            true,
+        )
+        .unwrap();
         let args = InstallFileArgs {
             mode: InstallFileMode::Direct(InstallFileSource::Url {
                 url,
@@ -1377,18 +1730,233 @@ mod tests {
             }),
             ..args_for(&target, &data)
         };
-        let err = ipc_install_file(args, crate::ipc::progress_noop())
+        let err = super::super::download::CURRENT
+            .scope(ctx.clone(), ipc_install_file(args, crate::ipc::progress_noop()))
             .await
             .unwrap_err();
+        super::super::download::finish(&ctx);
+        super::super::download::end(&id);
         server.await.unwrap();
         assert_eq!(
             find(err.error.as_ref()).map(|f| f.tag),
             Some("NET_SHORT_BODY".into())
         );
-        assert_eq!(
-            err.insight.and_then(|i| i.error).as_deref(),
-            Some("NET_SHORT_BODY")
+        assert!(!is_hash_mismatch(&err.error));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn multichunk_stream_reports_streaming_progress_and_preserves_original_indices() {
+        use tokio::io::AsyncWriteExt;
+
+        let dir = temp_dir();
+        // Two chunks with incompressible data whose input order is reversed relative to stream position.
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut random_bytes = |len: usize| -> Vec<u8> {
+            (0..len)
+                .map(|_| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    seed as u8
+                })
+                .collect()
+        };
+        let data_first = random_bytes(64 * 1024);
+        let data_second = random_bytes(48 * 1024);
+        let packed_first = zstd::encode_all(&data_first[..], 3).unwrap();
+        let packed_second = zstd::encode_all(&data_second[..], 3).unwrap();
+        let gap = vec![0xAAu8; 64];
+
+        let target_a = dir.join("later_in_stream.bin");
+        let target_b = dir.join("earlier_in_stream.bin");
+        let pos_b = 100usize;
+        let pos_a = pos_b + packed_first.len() + gap.len();
+
+        let make_args = |target: &Path, data: &[u8], offset: usize, wire_len: usize| InstallFileArgs {
+            mode: InstallFileMode::Direct(InstallFileSource::Sliced {
+                parts: vec![(offset as u64, wire_len as u64)],
+                skip_decompress: false,
+            }),
+            ..args_for(target, data)
+        };
+
+        // orig_index 0 is at pos_a (later in stream), orig_index 1 is at pos_b (earlier in stream)
+        let mut chunks = vec![
+            ChunkWithPosition {
+                orig_index: 0,
+                position: pos_a - pos_b,
+                args: make_args(&target_a, &data_second, pos_a, packed_second.len()),
+            },
+            ChunkWithPosition {
+                orig_index: 1,
+                position: 0,
+                args: make_args(&target_b, &data_first, pos_b, packed_first.len()),
+            },
+        ];
+        chunks.sort_by_key(|c| c.position);
+
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let notify = {
+            let log = log.clone();
+            progress_notify(move |p| log.lock().unwrap().push(p))
+        };
+        let reporters = build_chunk_reporters(&chunks, &notify);
+        reporters[0].segment();
+
+        let (mut writer, reader) = tokio::io::duplex(4096);
+        let feed_first = packed_first.clone();
+        let feed_second = packed_second.clone();
+        let producer = tokio::spawn(async move {
+            // Drip-feed in 4 KiB pieces so multiple intermediate streaming snapshots are emitted.
+            for piece in feed_first.chunks(4096) {
+                writer.write_all(piece).await.unwrap();
+                tokio::task::yield_now().await;
+            }
+            writer.write_all(&gap).await.unwrap();
+            for piece in feed_second.chunks(4096) {
+                writer.write_all(piece).await.unwrap();
+                tokio::task::yield_now().await;
+            }
+            writer.shutdown().await.unwrap();
+        });
+
+        let results = run_multichunk_stream(&chunks, reporters, reader, &None)
+            .await
+            .unwrap();
+        producer.await.unwrap();
+
+        // Results must stay in original caller order: [0] = data_second, [1] = data_first.
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0].as_ref().copied().unwrap(), data_second.len());
+        assert_eq!(results[1].as_ref().copied().unwrap(), data_first.len());
+        assert_eq!(std::fs::read(&target_a).unwrap(), data_second);
+        assert_eq!(std::fs::read(&target_b).unwrap(), data_first);
+
+        let snaps: Vec<_> = log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|p| match p {
+                Progress::File(f) => Some(f.clone()),
+                _ => None,
+            })
+            .collect();
+
+        // Streamed chunk at position 0 had orig_index == 1 and emitted intermediate progress < total.
+        let idx1: Vec<_> = snaps.iter().filter(|f| f.index == 1).collect();
+        let idx0: Vec<_> = snaps.iter().filter(|f| f.index == 0).collect();
+        assert!(
+            idx1.iter()
+                .any(|f| !f.finished && f.completed > 0 && f.completed < data_first.len() as u64),
+            "expected intermediate streaming snapshot for chunk orig_index=1, got {idx1:?}"
         );
+        for (series, expected_total) in [
+            (&idx1, data_first.len() as u64),
+            (&idx0, data_second.len() as u64),
+        ] {
+            let mut prev = 0u64;
+            for f in series {
+                assert!(f.completed >= prev, "progress regressed: {f:?}");
+                assert!(
+                    f.completed <= expected_total,
+                    "progress exceeded work_total: {f:?}"
+                );
+                assert_eq!(f.work_total, expected_total);
+                prev = f.completed;
+            }
+            let last = series.last().unwrap();
+            assert!(last.finished);
+            assert_eq!(last.completed, expected_total);
+            assert_eq!(last.processed, expected_total);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_failure_attaches_local_code_and_patch_preserves_network_error() {
+        use crate::utils::code::{DISK_FULL, FILE_IO_FAILED};
+        use crate::utils::net_failure::find;
+
+        let full = write_failure(
+            Failure::Write(std::io::Error::from(std::io::ErrorKind::StorageFull)),
+            Path::new("staged.bin"),
+        );
+        assert!(matches!(extract(&full), Extracted::Coded(c) if c.code == DISK_FULL));
+        assert!(is_fatal_local_or_cancel(&full));
+
+        let read_back = write_failure(
+            Failure::ReadBack(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "denied",
+            )),
+            Path::new("staged.bin"),
+        );
+        assert!(is_fatal_local_or_cancel(&read_back));
+
+        struct NetFail;
+        impl Read for NetFail {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other(ClassifiedNetworkError {
+                    failure: NetFailure::stalled(),
+                    original_error: "stalled".into(),
+                    url: "http://x/p".into(),
+                }))
+            }
+        }
+        let (old, new, diff) = patch_fixture();
+        let dir = temp_dir();
+        let target = dir.join("patched.bin");
+        let never = || false;
+        let reader = Read::chain(std::io::Cursor::new(&diff[..diff.len() / 2]), NetFail);
+        let net_err = write_patched(
+            &mut std::io::Cursor::new(&old),
+            old.len() as u64,
+            reader,
+            diff.len(),
+            &args_for(&target, &new),
+            &target,
+            &reporter(Arc::new(Mutex::new(Vec::new()))),
+            &never,
+        )
+        .unwrap_err();
+        assert_eq!(find(net_err.as_ref()).map(|f| f.tag), Some("NET_STALLED".into()));
+        assert!(!matches!(extract(&net_err), Extracted::Coded(c) if c.code == FILE_IO_FAILED));
+        assert!(!is_fatal_local_or_cancel(&net_err));
+
+        struct FullOld;
+        impl Read for FullOld {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::from(std::io::ErrorKind::StorageFull))
+            }
+        }
+        impl Seek for FullOld {
+            fn seek(&mut self, _: std::io::SeekFrom) -> std::io::Result<u64> {
+                Ok(0)
+            }
+        }
+        let local_err = write_patched(
+            &mut FullOld,
+            old.len() as u64,
+            std::io::Cursor::new(&diff),
+            diff.len(),
+            &args_for(&target, &new),
+            &target,
+            &reporter(Arc::new(Mutex::new(Vec::new()))),
+            &never,
+        )
+        .unwrap_err();
+        assert!(matches!(extract(&local_err), Extracted::Coded(c) if c.code == DISK_FULL));
+        assert!(is_fatal_local_or_cancel(&local_err));
+
+        // Make parent a regular file so create_staged_file_blocking fails with a fatal local I/O error.
+        let blocker = dir.join("not-a-dir");
+        std::fs::write(&blocker, b"x").unwrap();
+        let staged_err =
+            crate::fs::create_staged_file_blocking(&blocker.join("out.bin")).unwrap_err();
+        assert!(is_fatal_local_or_cancel(&staged_err));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
