@@ -1,0 +1,31 @@
+name: 使用疑问
+description: 询问 Kirara 安装、打包、配置或兼容性相关问题
+title: "[疑问] "
+labels: ["question"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        提问前请先阅读 [README](https://github.com/bainian-gudu/Kirara#readme) 和[最新版本说明](https://github.com/bainian-gudu/Kirara/releases/latest)。
+
+  - type: textarea
+    id: question
+    attributes:
+      label: 你的问题
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: 版本
+      placeholder: 例如 1.1.0
+    validations:
+      required: true
+
+  - type: textarea
+    id: tried
+    attributes:
+      label: 已尝试的操作
+    validations:
+      required: false

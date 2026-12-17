@@ -1,0 +1,97 @@
+name: 问题反馈
+description: 报告 Kirara 安装器、更新器或打包工具的故障与异常行为
+title: "[问题] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈。请先确认使用的是[最新版本](https://github.com/bainian-gudu/Kirara/releases/latest)，并搜索过已有 Issue。
+        本仓库基于 [kachina-installer](https://github.com/YuehaiTeam/kachina-installer) 并带有本地修改，相关说明见 [UPSTREAM.md](https://github.com/bainian-gudu/Kirara/blob/main/UPSTREAM.md)。
+
+        **请勿在 Issue 中粘贴密码、令牌、CDK、私钥、签名文件内容或完整凭据。**
+
+  - type: dropdown
+    id: component
+    attributes:
+      label: 涉及的环节
+      options:
+        - 离线安装
+        - 在线安装 / 更新
+        - 混合安装
+        - 卸载
+        - 打包器 CLI（pack / gen / extract 等）
+        - 构建或开发
+        - 其他 / 不确定
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: 版本
+      description: Kirara Release 的版本号，或 kirara-builder 的构建版本
+      placeholder: 例如 1.1.0
+    validations:
+      required: true
+
+  - type: input
+    id: windows-version
+    attributes:
+      label: Windows 版本
+      placeholder: 例如 Windows 11 24H2 x64
+    validations:
+      required: true
+
+  - type: textarea
+    id: config
+    attributes:
+      label: 相关配置（脱敏）
+      description: 如与配置文件有关，请贴出相关片段；先删除 CDK、令牌、签名等敏感信息。
+      render: json
+    validations:
+      required: false
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤
+      placeholder: |
+        1. ……
+        2. ……
+        3. ……
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: 预期结果
+    validations:
+      required: true
+
+  - type: textarea
+    id: actual
+    attributes:
+      label: 实际结果
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: 日志或截图
+      description: 请粘贴相关日志，或把截图拖进编辑框。
+      render: shell
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: 提交前确认
+      options:
+        - label: 我已搜索过已有 Issue，未发现相同问题
+          required: true
+        - label: 我已阅读 README，并确认使用的是最新版本
+          required: true
